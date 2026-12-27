@@ -79,8 +79,13 @@ impl LocalStorage {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let temp_filename = filename.replace(".json", &format!(".TEMP-{}.json", random_string));
-        self.temp_dir.join(temp_filename)
+        // Place the temp file beside the target so the atomic rename always
+        // stays on the target's filesystem, even when .temp/ lives on another mount.
+        let temp_filename = format!(".{}.TEMP-{}.json", filename, random_string);
+        target_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(temp_filename)
     }
 
     /// Acquire an exclusive lock on the given file path.
@@ -129,5 +134,82 @@ impl StorageBackend for LocalStorage {
     fn set_archive(&self, data: &HashMap<String, StorageItem>) -> Result<()> {
         let _lock = self.lock_file(&self.archive_file)?;
         self.write_json_file(&self.archive_file, data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskbook_common::Task;
+
+    fn test_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("tb-local-storage-test-{}", Uuid::new_v4()))
+    }
+
+    fn sample_items() -> HashMap<String, StorageItem> {
+        let mut data = HashMap::new();
+        data.insert(
+            "1".to_string(),
+            StorageItem::Task(Task::new(
+                1,
+                "Test task".to_string(),
+                vec!["Board".to_string()],
+                1,
+            )),
+        );
+        data
+    }
+
+    #[test]
+    fn temp_file_is_placed_beside_target() {
+        let dir = test_dir();
+        let storage = LocalStorage::new(&dir).unwrap();
+
+        for target in [&storage.storage_file, &storage.archive_file] {
+            let temp = storage.get_temp_file(target);
+            assert_eq!(
+                temp.parent(),
+                target.parent(),
+                "temp file for {target:?} must live in the target directory"
+            );
+            assert_ne!(temp, *target);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_do_not_depend_on_sibling_temp_dir() {
+        let dir = test_dir();
+        let storage = LocalStorage::new(&dir).unwrap();
+
+        // Make the sibling .temp directory unusable while storage/ and archive/
+        // stay healthy. A write that places its temp file under .temp fails here,
+        // just as rename(2) fails with EXDEV when .temp is another filesystem.
+        let temp_dir = dir.join(".temp");
+        fs::remove_dir_all(&temp_dir).unwrap();
+        fs::write(&temp_dir, b"not a directory").unwrap();
+
+        let data = sample_items();
+        storage.set(&data).unwrap();
+        assert_eq!(storage.get().unwrap().len(), 1);
+
+        storage.set_archive(&data).unwrap();
+        assert_eq!(storage.get_archive().unwrap().len(), 1);
+
+        for sub in ["storage", "archive"] {
+            let leftovers: Vec<_> = fs::read_dir(dir.join(sub))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| name.contains("TEMP"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "temp files left in {sub}: {leftovers:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
